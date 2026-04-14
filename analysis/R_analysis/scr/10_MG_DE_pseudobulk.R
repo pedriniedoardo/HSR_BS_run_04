@@ -1,0 +1,470 @@
+# libraries ---------------------------------------------------------------
+library(Seurat)
+library(tidyverse)
+library(scales)
+library(ggrepel)
+library(cowplot)
+library(DESeq2)
+library(RNAseqQC)
+library(limma)
+library(ashr)
+library(magick)
+library(UpSetR)
+library(ComplexHeatmap)
+library(pals)
+
+# read in the final object ------------------------------------------------
+#
+scobj <- readRDS("../../out/object/sobj_processed_donor.rds")
+DimPlot(scobj,label = T,raster = T,group.by = "seurat_clusters")
+DimPlot(scobj,label = T,raster = T,group.by = "expertAnno.l1")
+DimPlot(scobj,label = T,raster = T,group.by = "treat_full")
+DimPlot(scobj,label = T,raster = T,group.by = "treat_full",split.by = "expertAnno.l1")
+
+# wrangling ---------------------------------------------------------------
+# explore the full meta
+scobj@meta.data
+
+# fix some of the column of the metadata to have a better separator
+scobj@meta.data$id_donor_sample <- str_replace_all(scobj@meta.data$id_donor_sample,pattern = "_","\\.")
+scobj@meta.data$treat_full <- str_replace_all(scobj@meta.data$treat_full,pattern = "_","\\.")
+
+# aggregate the expression per sample per treatment, donor and cell type
+cts_sample_all <- AggregateExpression(object = scobj,
+                                      group.by = c("id_donor_sample","harmonized_donor2","treat_full", "expertAnno.l1"),
+                                      assays = 'RNA',
+                                      slot = "counts",
+                                      return.seurat = FALSE)
+
+
+GOI <- c("SEMA5A","ROBO2","SEMA5B","ROBO1")
+GOI <- c("CD86","CD40","SAMD9L","IFITM2","TNFAIP2")
+test <- AverageExpression(scobj,features = GOI,group.by = c("id_donor_sample","harmonized_donor2","treat_full", "expertAnno.l1")) %>%
+  data.frame() %>% 
+  rownames_to_column("gene") %>% 
+  # pull only the MG cells
+  dplyr::select("gene",contains("MG")) %>% 
+  # remove the unassigned donors
+  dplyr::select(-contains("unassigned")) %>% 
+  pivot_longer(names_to = "sample",values_to = "avg",-gene)
+
+test %>%
+  separate(sample,into = c("id_sample_short","harmonized_donor2","treat_full", "expertAnno.l1"),remove = F,sep = "_") %>%
+  filter(treat_full %in% c("BASELINE","CSF.MS")) %>%
+  ggplot(aes(x=treat_full,y=avg))+geom_boxplot(outlier.shape = NA)+geom_point(position = position_jitter(width = 0.1))+
+  facet_wrap(~gene,scales = "free")+theme_cowplot()+theme(strip.background = element_blank())
+
+# MG processing -----------------------------------------------------------
+# focus on the immune cells
+# 1. Get counts matrix
+counts_MG <- cts_sample_all$RNA %>% 
+  data.frame() %>% 
+  rownames_to_column("gene") %>% 
+  # pull only the MG cells
+  dplyr::select("gene",contains("MG")) %>% 
+  # remove the unassigned donors
+  dplyr::select(-contains("unassigned")) %>% 
+  column_to_rownames("gene")
+
+# 2. generate sample level metadata
+colData_MG <- data.frame(samples = colnames(counts_MG)) %>%
+  separate(samples,into = c("id_sample_short","harmonized_donor2","treat_full", "expertAnno.l1"),remove = F,sep = "_") %>%
+  mutate(treat_full = factor(treat_full,levels = c("BASELINE","CSF.MS","CSF.MS.ALA","CSF.MS.DAS","CSF.MS.IBU","CSF.MS.TOLE","CYTOlow","IgG","IgG.TOLE")))
+
+# perform DESeq2 ----------------------------------------------------------
+# build the model
+treat_full <- colData_MG$treat_full
+design_MG <- model.matrix(~ treat_full)
+colnames(design_MG)[1] <- c("intercept")
+# save the disign
+saveRDS(design_MG,"../../out/object/design_MG_refBASELINE.rds")
+
+# Create DESeq2 object   
+dds_MG <- DESeqDataSetFromMatrix(countData = counts_MG,
+                                 colData = colData_MG,
+                                 design = design_MG)
+
+# filter
+# filter at least 10 read per gene per sample
+keep_MG <- edgeR::filterByExpr(counts(dds_MG), group = colData_MG$treat_full)
+# keep_MG <- rowSums(counts(dds_MG)) >=10
+dds_MG_filter <- dds_MG[keep_MG,]
+
+# scale the data
+vds_MG_filter <- vst(dds_MG_filter, blind = F)
+
+# clustering samples ------------------------------------------------------
+# set seed to control random annotation colors
+pdf("../../out/plot/heatmap_SampleCluster_pseudobulk_MG_refBASELINE.pdf",width = 12,height = 8)
+set.seed(26)
+hm_MG <- plot_sample_clustering(vds_MG_filter,
+                                anno_vars = c("treat_full","harmonized_donor2"),
+                                distance = "euclidean")
+draw(hm_MG,heatmap_legend_side = "left",annotation_legend_side = "left",padding = unit(c(2, 2, 2, 30), "mm"))
+dev.off()
+
+# PCA ---------------------------------------------------------------------
+plot_vsd_MG <- plotPCA(vds_MG_filter,
+                       intgroup = c("treat_full","harmonized_donor2")) +
+  theme_bw()
+
+plot_vsd_MG$data %>%
+  # ggplot(aes(x=PC1,y=PC2,col=condition,label=clone,shape=gender_update)) +
+  ggplot(aes(x=PC1,y=PC2,col=treat_full,shape=harmonized_donor2)) +
+  geom_point(size =3,alpha=0.6) +
+  # ggrepel::geom_text_repel(show.legend = F)+
+  scale_x_continuous(expand = expansion(mult = 0.1))+
+  theme_bw() + ylab(plot_vsd_MG$labels[1]) + xlab(plot_vsd_MG$labels[2])
+ggsave("../../out/plot/PCA_pseudobulk_MG_refBASELINE.pdf",width = 8,height = 6)
+
+# run DE ------------------------------------------------------------------
+# run DESeq2
+ddsHTSeq_MG_filter <- DESeq(dds_MG_filter)
+
+# Check the coefficients for the comparison
+resultsNames(ddsHTSeq_MG_filter)
+
+# save the filtered object
+saveRDS(ddsHTSeq_MG_filter,"../../out/object/ddsHTSeq_pseudobulk_MG_refBASELINE.rds")
+
+# print the contrast
+resultsNames(ddsHTSeq_MG_filter)
+
+# save the resut of the contrast of interest. notice that is also possible to set the alpha value for the significance (adj-p value)
+contrast_MG <- makeContrasts(CSF.MS_vs_BASELINE = treat_fullCSF.MS,
+                             CSF.MS.ALA_vs_BASELINE = treat_fullCSF.MS.ALA,
+                             CSF.MS.DAS_vs_BASELINE = treat_fullCSF.MS.DAS,
+                             CSF.MS.IBU_vs_BASELINE = treat_fullCSF.MS.IBU,
+                             CSF.MS.TOLE_vs_BASELINE = treat_fullCSF.MS.TOLE,
+                             CYTOlow_vs_BASELINE = treat_fullCYTOlow,
+                             IgG_vs_BASELINE = treat_fullIgG,
+                             IgG.TOLE_vs_BASELINE = treat_fullIgG.TOLE,
+                             levels = design_MG)
+
+# pull the results table
+res_CSF.MS <- results(ddsHTSeq_MG_filter, contrast=contrast_MG[,"CSF.MS_vs_BASELINE"],alpha = 0.05)
+summary(res_CSF.MS)
+res_CSF.MS.ALA <- results(ddsHTSeq_MG_filter, contrast=contrast_MG[,"CSF.MS.ALA_vs_BASELINE"],alpha = 0.05)
+summary(res_CSF.MS.ALA)
+res_CSF.MS.DAS <- results(ddsHTSeq_MG_filter, contrast=contrast_MG[,"CSF.MS.DAS_vs_BASELINE"],alpha = 0.05)
+summary(res_CSF.MS.DAS)
+res_CSF.MS.IBU <- results(ddsHTSeq_MG_filter, contrast=contrast_MG[,"CSF.MS.IBU_vs_BASELINE"],alpha = 0.05)
+summary(res_CSF.MS.IBU)
+res_CSF.MS.TOLE <- results(ddsHTSeq_MG_filter, contrast=contrast_MG[,"CSF.MS.TOLE_vs_BASELINE"],alpha = 0.05)
+summary(res_CSF.MS.TOLE)
+res_CYTOlow <- results(ddsHTSeq_MG_filter, contrast=contrast_MG[,"CYTOlow_vs_BASELINE"],alpha = 0.05)
+summary(res_CYTOlow)
+res_IgG <- results(ddsHTSeq_MG_filter, contrast=contrast_MG[,"IgG_vs_BASELINE"],alpha = 0.05)
+summary(res_IgG)
+res_IgG.TOLE <- results(ddsHTSeq_MG_filter, contrast=contrast_MG[,"IgG.TOLE_vs_BASELINE"],alpha = 0.05)
+summary(res_IgG.TOLE)
+
+# add the gene symbols
+df_res <- 
+  list(CSF.MS = res_CSF.MS,
+       CSF.MS.ALA = res_CSF.MS.ALA,
+       CSF.MS.DAS = res_CSF.MS.DAS,
+       CSF.MS.IBU = res_CSF.MS.IBU,
+       CSF.MS.TOLE = res_CSF.MS.TOLE,
+       CYTOlow = res_CYTOlow,
+       IgG = res_IgG,
+       IgG.TOLE = res_IgG.TOLE) %>%
+  lapply(function(x){
+    df <- x %>%
+      data.frame() %>%
+      rownames_to_column(var = "symbol") %>%
+      arrange(pvalue)
+    # left_join(LUT_gene,by = c("symbol"="gene_name"))
+    df
+  }) %>%
+  bind_rows(.id = "conditionVsBASELINE")
+# save the table
+df_res %>%
+  write_tsv("../../out/table/DE_treatvsBASELINE_pseudobulk_MG.tsv")
+
+# shrink ------------------------------------------------------------------  
+res_CSF.MS_shr <- lfcShrink(ddsHTSeq_MG_filter, res = res_CSF.MS, type = "ashr")
+res_CSF.MS.ALA_shr <- lfcShrink(ddsHTSeq_MG_filter, res = res_CSF.MS.ALA, type = "ashr")
+res_CSF.MS.DAS_shr <- lfcShrink(ddsHTSeq_MG_filter, res = res_CSF.MS.DAS, type = "ashr")
+res_CSF.MS.IBU_shr <- lfcShrink(ddsHTSeq_MG_filter, res = res_CSF.MS.IBU, type = "ashr")
+res_CSF.MS.TOLE_shr <- lfcShrink(ddsHTSeq_MG_filter, res = res_CSF.MS.TOLE, type = "ashr")
+res_CYTOlow_shr <- lfcShrink(ddsHTSeq_MG_filter, res = res_CYTOlow, type = "ashr")
+res_IgG_shr <- lfcShrink(ddsHTSeq_MG_filter, res = res_IgG, type = "ashr")
+res_IgG.TOLE_shr <- lfcShrink(ddsHTSeq_MG_filter, res = res_IgG.TOLE, type = "ashr")
+
+# save the table of DEGs
+df_res_shr <- 
+  list(CSF.MS_shr = res_CSF.MS_shr,
+       CSF.MS.ALA_shr = res_CSF.MS.ALA_shr,
+       CSF.MS.DAS_shr = res_CSF.MS.DAS_shr,
+       CSF.MS.IBU_shr = res_CSF.MS.IBU_shr,
+       CSF.MS.TOLE_shr = res_CSF.MS.TOLE_shr,
+       CYTOlow_shr = res_CYTOlow_shr,
+       IgG_shr = res_IgG_shr,
+       IgG.TOLE_shr = res_IgG.TOLE_shr) %>%
+  lapply(function(x){
+    df <- x %>%
+      data.frame() %>%
+      rownames_to_column(var = "symbol") %>%
+      arrange(pvalue)
+    # left_join(LUT_gene,by = c("symbol"="gene_name"))
+    df
+  }) %>%
+  bind_rows(.id = "conditionVsBASELINE")
+# save the table
+df_res_shr %>%
+  write_tsv("../../out/table/DE_treatvsBASELINE_pseudobulk_MG_shr.tsv")
+
+# Another useful diagnostic plot is the histogram of the p values (figure below). This plot is best formed by excluding genes with very small counts, which otherwise generate spikes in the histogram.
+df_res %>%
+  data.frame()%>%
+  dplyr::filter(baseMean>1) %>%
+  ggplot(aes(x=pvalue))+geom_histogram(breaks = 0:20/20) +
+  facet_wrap(~conditionVsBASELINE)+
+  theme_bw()+
+  theme(strip.background = element_blank())
+ggsave("../../out/plot/histogram_pvalue_pseudobulk_MG_refBASELINE.pdf",width = 6,height = 6)
+
+# volcano -----------------------------------------------------------------
+# add the info of the genename
+plot_volcano <- df_res %>%
+  # add a clor variable in case significant
+  mutate(col=ifelse(((padj<0.05)&abs(log2FoldChange)>1&!is.na(symbol)),yes = 1,no = 0)) %>% 
+  filter(!is.na(col))
+
+plot_volcano %>%
+  ggplot(aes(x=log2FoldChange,y=-log(padj)))+
+  # geom_point()
+  geom_point(data = plot_volcano[plot_volcano$col==0,],aes(x=log2FoldChange,y=-log(padj),col=factor(col)),alpha=0.05)+
+  geom_point(data = plot_volcano[plot_volcano$col==1,],aes(x=log2FoldChange,y=-log(padj),col=factor(col)),alpha=0.5)+
+  geom_vline(xintercept = c(-1,1),col="red",linetype="dashed")+
+  geom_hline(yintercept = (-log(0.05)),col="red",linetype="dashed")+
+  scale_color_manual(values = c("black","red"))+theme(legend.position = "none")+
+  # ggrepel::geom_text_repel(
+  #   data = plot_volcano[plot_volcano$col==1,][1:1000,],
+  #   aes(label = symbol),max.overlaps = 1,segment.alpha=0.4,
+  #   size = 2,
+  #   box.padding = unit(0.35, "lines"),
+  #   point.padding = unit(0.3, "lines")) +
+  ggrepel::geom_text_repel(
+    data = plot_volcano %>% group_by(conditionVsBASELINE) %>% arrange(padj) %>% dplyr::slice(1:10),
+    aes(label = symbol),segment.alpha=0.4) +
+  facet_wrap(~conditionVsBASELINE)+
+  theme_bw()+
+  theme(strip.background = element_blank())+
+  theme(legend.position = "none")
+ggsave("../../out/plot/vulcano_plot_pseudobulk_MG_refBASELINE.pdf",width = 20,height = 20)
+
+#
+plot_volcano_shr <- df_res_shr %>%
+  # add a clor variable in case significant
+  mutate(col=ifelse(((padj<0.05)&abs(log2FoldChange)>1&!is.na(symbol)),yes = 1,no = 0)) %>% 
+  filter(!is.na(col))
+
+plot_volcano_shr %>%
+  ggplot(aes(x=log2FoldChange,y=-log(padj)))+
+  # geom_point()
+  geom_point(data = plot_volcano_shr[plot_volcano_shr$col==0,],aes(x=log2FoldChange,y=-log(padj),col=factor(col)),alpha=0.05)+
+  geom_point(data = plot_volcano_shr[plot_volcano_shr$col==1,],aes(x=log2FoldChange,y=-log(padj),col=factor(col)),alpha=0.5)+
+  geom_vline(xintercept = c(-1,1),col="red",linetype="dashed")+
+  geom_hline(yintercept = (-log(0.05)),col="red",linetype="dashed")+
+  scale_color_manual(values = c("black","red"))+theme(legend.position = "none")+
+  ggrepel::geom_text_repel(
+    data = plot_volcano_shr %>% group_by(conditionVsBASELINE) %>% arrange(padj) %>% dplyr::slice(1:10),
+    aes(label = symbol),segment.alpha=0.4) +
+  facet_wrap(~conditionVsBASELINE)+
+  theme_bw()+
+  theme(strip.background = element_blank())+
+  theme(legend.position = "none")
+ggsave("../../out/plot/vulcano_plot_pseudobulk_MG_refBASELINE_shr.pdf",width = 20,height = 20)
+
+# MA plot -----------------------------------------------------------------
+df_res %>%
+  filter(!is.na(padj)) %>% 
+  data.frame()%>%
+  mutate(color = ifelse(padj<0.05,yes = 1,no = 0))%>%
+  mutate(color = factor(ifelse(is.na(color),yes = 0,no = color)))%>%
+  arrange(color) %>% 
+  ggplot(aes(baseMean,y = log2FoldChange,col=color)) + geom_point(alpha=0.2) + 
+  scale_x_log10() + scale_color_manual(values = c("gray","red")) +
+  facet_wrap(~conditionVsBASELINE)+
+  theme_bw()+
+  theme(strip.background = element_blank()) +
+  theme(legend.position = "none")
+ggsave("../../out/plot/MA_plot_pseudobulk_MG_refBASELINE.pdf",width = 20,height = 20)
+
+# shr
+df_res_shr %>%
+  filter(!is.na(padj)) %>% 
+  data.frame()%>%
+  mutate(color = ifelse(padj<0.05,yes = 1,no = 0))%>%
+  mutate(color = factor(ifelse(is.na(color),yes = 0,no = color)))%>%
+  arrange(color) %>% 
+  ggplot(aes(baseMean,y = log2FoldChange,col=color)) + geom_point(alpha=0.2) + 
+  scale_x_log10() + scale_color_manual(values = c("gray","red")) +
+  facet_wrap(~conditionVsBASELINE)+
+  theme_bw()+
+  theme(strip.background = element_blank()) +
+  theme(legend.position = "none")
+ggsave("../../out/plot/MA_plot_pseudobulk_MG_refBASELINE_shr.pdf",width = 20,height = 20)
+
+# heatmaps ----------------------------------------------------------------
+# pull the scaled values
+mat_filter_MG <- assay(vds_MG_filter) %>%
+  data.frame() %>%
+  # dplyr::select(contains(c("_0_","_6_"))) %>%
+  as.matrix()
+
+# the DEGs plot
+DEG_2 <- df_res_shr %>%
+  data.frame()%>%
+  # add a clor variable in case significant
+  mutate(col=ifelse(((padj<0.05)&abs(log2FoldChange)>1),yes = 1,no = 0)) %>%
+  dplyr::filter(col==1) %>%
+  pull(symbol) %>%
+  unique()
+
+# mat_filter <- assay(vds_filter) %>%
+#   data.frame() %>%
+#   # dplyr::select(contains(c("_0_","_6_"))) %>%
+#   as.matrix()
+
+mat_shr_MG <- mat_filter_MG[rownames(vds_MG_filter) %in% DEG_2, ]
+mat2_shr_MG <- (mat_shr_MG - rowMeans(mat_shr_MG))/rowSds(mat_shr_MG,useNames = TRUE)
+#
+meta_sample_MG <- data.frame(colname = colnames(mat2_shr_MG)) %>% 
+  left_join(colData_MG,by=c("colname"="samples"))
+
+# make the column of the matrix more readable
+colnames(mat2_shr_MG) <- meta_sample_MG$colname
+
+color_id <- alphabet(length(unique(meta_sample_MG$treat_full)))
+# check the colors
+show_col(color_id)
+
+# build the named vector
+names(color_id) <- unique(meta_sample_MG$treat_full)
+color_id
+
+column_ha_shr_MG <- HeatmapAnnotation(treat = meta_sample_MG$treat_full,
+                                      col = list(treat = color_id)) 
+
+ht2_shr_MG <- Heatmap(mat2_shr_MG, show_column_names = T,raster_by_magick = T,show_row_dend = F, use_raster = T,
+                      name = "exp", 
+                      column_title = "MG_shr",
+                      # row_names_gp = gpar(fontsize = 3),
+                      top_annotation = column_ha_shr_MG,show_row_names = F,
+                      # cluster_rows = F, 
+                      # right_annotation = row_ha, 
+                      # row_split = rep(c(1,2,3,4),c(2,3,4,7))
+                      
+) 
+pdf("../../out/plot/heatmap_DEG_plot_pseudobulk_MG_refBASELINE_shr.pdf",width = 9,height = 14) 
+draw(ht2_shr_MG,heatmap_legend_side = "left",annotation_legend_side = "left",padding = unit(c(40,2,2, 2), "mm")) 
+dev.off()
+
+# upset plot --------------------------------------------------------------
+# read in the table of DEGs
+df_res_shr <- read_tsv("../../out/table/DE_treatvsBASELINE_pseudobulk_MG_shr.tsv")
+
+# build a list of common elements belonging to each set of fegs  
+list_DE_up <- df_res_shr %>%
+  split(f = .$conditionVsBASELINE) %>%
+  lapply(function(x){
+    x %>%
+      filter(padj < 0.05,log2FoldChange>1) %>% 
+      pull(symbol) %>%
+      unique()  
+  })
+
+glimpse(list_DE_up)  
+
+list_DE_down <- df_res_shr %>%
+  split(f = .$conditionVsBASELINE) %>%
+  lapply(function(x){
+    x %>%
+      filter(padj < 0.05,log2FoldChange<(-1)) %>% 
+      pull(symbol) %>%
+      unique()  
+  })
+glimpse(list_DE_down)  
+
+# try the upset plot version 
+# library(UpSetR) 
+pdf("../../out/plot/upset_DEG_UP_plot_pseudobulk_MG_refBASELINE_shr.pdf",width = 14,height = 7,onefile = T) 
+upset(fromList(list_DE_up), order.by = "freq",nsets = 10) 
+dev.off()
+
+pdf("../../out/plot/upset_DEG_DOWN_plot_pseudobulk_MG_refBASELINE_shr.pdf",width = 14,height = 7,onefile = T) 
+upset(fromList(list_DE_down), order.by = "freq",nsets = 10) 
+dev.off()
+
+# pull the intersections
+df1_UP <- lapply(list_DE_up,function(x){
+  data.frame(gene = x)
+}) %>% 
+  bind_rows(.id = "path")
+
+df1_DOWN <- lapply(list_DE_down,function(x){
+  data.frame(gene = x)
+}) %>% 
+  bind_rows(.id = "path")
+
+head(df1_UP)
+head(df1_DOWN)
+
+df2_UP <- data.frame(gene=unique(unlist(list_DE_up)))
+df2_DOWN <- data.frame(gene=unique(unlist(list_DE_down)))
+
+head(df2_UP)
+head(df2_DOWN)
+
+df_int_UP <- lapply(df2_UP$gene,function(x){
+  # pull the name of the intersections
+  intersection <- df1_UP %>% 
+    dplyr::filter(gene==x) %>% 
+    arrange(path) %>% 
+    pull("path") %>% 
+    paste0(collapse = "|")
+  
+  # build the dataframe
+  data.frame(gene = x,int = intersection)
+}) %>% 
+  bind_rows()
+
+df_int_DOWN <- lapply(df2_DOWN$gene,function(x){
+  # pull the name of the intersections
+  intersection <- df1_DOWN %>% 
+    dplyr::filter(gene==x) %>% 
+    arrange(path) %>% 
+    pull("path") %>% 
+    paste0(collapse = "|")
+  
+  # build the dataframe
+  data.frame(gene = x,int = intersection)
+}) %>% 
+  bind_rows()
+
+df_int_UP %>%
+  write_tsv("../../out/table/upset_DEG_UP_plot_pseudobulk_MG_refBASELINE_shr.tsv")
+
+df_int_DOWN %>%
+  write_tsv("../../out/table/upset_DEG_DOWN_plot_pseudobulk_MG_refBASELINE_shr.tsv")
+
+head(df_int_UP,n=20)
+head(df_int_DOWN,n=20)
+
+df_int_UP %>% 
+  group_by(int) %>% 
+  summarise(n=n()) %>% 
+  arrange(desc(n))
+
+df_int_DOWN %>% 
+  group_by(int) %>% 
+  summarise(n=n()) %>% 
+  arrange(desc(n))
+
+# PLOT DISPERSION ---------------------------------------------------------
+pdf("../../out/plot/dispersion_plot_pseudobulk_MG_refBASELINE.pdf",width = 5,height = 5) 
+plotDispEsts(ddsHTSeq_MG_filter)
+dev.off()
